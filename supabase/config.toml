@@ -1,0 +1,2 @@
+[functions.analyze-tone]
+verify_jwt = true
