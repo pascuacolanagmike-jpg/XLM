@@ -68,10 +68,15 @@ export function PostComposer({ onPostCreated }: PostComposerProps) {
       imageUrl = supabase.storage.from('post-images').getPublicUrl(path).data.publicUrl;
     }
 
-    // 2. Insert the post
+    // 2. Insert the post — only include image_url when we actually have one.
+    //    Sending image_url: null breaks text posts if PostgREST's schema cache
+    //    is stale about that column (the whole insert gets rejected).
+    const insertPayload: Record<string, unknown> = { content: trimmed };
+    if (imageUrl) insertPayload.image_url = imageUrl;
+
     const { data, error } = await supabase
       .from('posts')
-      .insert({ content: trimmed, image_url: imageUrl })
+      .insert(insertPayload)
       .select('*, author:profiles!posts_author_id_fkey(*)')
       .single();
 
