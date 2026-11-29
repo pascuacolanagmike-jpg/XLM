@@ -169,10 +169,24 @@ export function PostCard({ post, onNavigateProfile, onPostDeleted }: PostCardPro
         )}
       </div>
 
-      {/* Content */}
-      <div className="px-4 pb-3">
-        <p className="text-slate-800 whitespace-pre-wrap leading-relaxed">{post.content}</p>
-      </div>
+      {/* Content (only if there is text) */}
+      {post.content && (
+        <div className="px-4 pb-3">
+          <p className="text-slate-800 whitespace-pre-wrap leading-relaxed">{post.content}</p>
+        </div>
+      )}
+
+      {/* Image attachment */}
+      {post.image_url && (
+        <div className="px-4 pb-3">
+          <img
+            src={post.image_url}
+            alt="Post attachment"
+            className="w-full rounded-xl ring-1 ring-slate-200/60 object-cover max-h-[500px]"
+            loading="lazy"
+          />
+        </div>
+      )}
 
       {/* Stats bar */}
       {(likeCount > 0 || comments.length > 0) && (
