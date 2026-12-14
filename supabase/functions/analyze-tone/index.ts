@@ -1,29 +1,28 @@
 /*
 # Analyze Tone — AI-powered tone analysis & content moderation
 
-This Supabase Edge Function proxies comment text to the Groq API for
-emotion classification and offensive content detection.
+Proxies comment text to the Groq API for emotion classification and
+offensive content detection.
 
-## How it works
-1. Receives a POST request with `{ text: string }` from the frontend.
-2. Sends the text to Groq's `openai/gpt-oss-20b` model with a system prompt
-   that instructs it to return a JSON object with label, score, and
-   isOffensive fields.
-3. Parses the JSON response and returns it to the frontend.
-4. The `GROQ_API_KEY` secret is read server-side and never exposed to the
-   browser.
+## Auth
+The gateway-level `verify_jwt` is OFF (so browser CORS preflight works),
+but this function performs its own JWT verification via the Authorization
+header. Only signed-in users can call it. Remove the "Manual JWT
+verification" block if you want it public.
 
-## Security
-- verify_jwt = true (only authenticated users can call this function).
-- The Groq API key lives as a Supabase edge function secret, never in the
-  frontend bundle.
-- CORS headers are set on every response.
+## Secrets
+GROQ_API_KEY is stored as a Supabase Edge Function secret and never
+exposed to the browser.
 */
+
+import { createClient } from "npm:@supabase/supabase-js@2";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-supabase-api-version",
+  "Access-Control-Max-Age": "86400",
 };
 
 const SYSTEM_PROMPT =
@@ -55,19 +54,54 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 Deno.serve(async (req: Request) => {
+  // ── 1. CORS preflight ───────────────────────────────────────────────
+  // MUST be the first thing, before any auth checks.
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
+    return new Response(null, { status: 204, headers: corsHeaders });
   }
 
   if (req.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
+  // ── 2. Manual JWT verification ──────────────────────────────────────
+  // verify_jwt is OFF at the gateway so browser preflight works.
+  // We enforce auth here instead.
+  const authHeader = req.headers.get("Authorization");
+  if (!authHeader?.startsWith("Bearer ")) {
+    return jsonResponse({ error: "Unauthorized" }, 401);
+  }
+
+  const token = authHeader.replace(/^Bearer\s+/i, "");
+
+  const supabaseUrl = Deno.env.get("SUPABASE_URL");
+  const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY");
+  if (!supabaseUrl || !supabaseAnonKey) {
+    console.error("Missing SUPABASE_URL / SUPABASE_ANON_KEY");
+    return jsonResponse({ error: "Server misconfigured." }, 500);
+  }
+
+  const supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
+    global: { headers: { Authorization: authHeader } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  const {
+    data: { user },
+    error: userError,
+  } = await supabaseClient.auth.getUser(token);
+
+  if (userError || !user) {
+    return jsonResponse({ error: "Unauthorized" }, 401);
+  }
+
+  // ── 3. Groq key ─────────────────────────────────────────────────────
   const apiKey = Deno.env.get("GROQ_API_KEY");
   if (!apiKey) {
     return jsonResponse({ error: "Tone analysis is not configured." }, 503);
   }
 
+  // ── 4. Parse request body ───────────────────────────────────────────
   let text: string;
   try {
     const body = await req.json();
@@ -79,23 +113,27 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Invalid JSON body." }, 400);
   }
 
+  // ── 5. Call Groq ────────────────────────────────────────────────────
   try {
-    const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: "openai/gpt-oss-20b",
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: text },
-        ],
-        temperature: 0,
-        max_tokens: 100,
-      }),
-    });
+    const groqRes = await fetch(
+      "https://api.groq.com/openai/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "openai/gpt-oss-20b",
+          messages: [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: text },
+          ],
+          temperature: 0,
+          max_tokens: 100,
+        }),
+      }
+    );
 
     if (!groqRes.ok) {
       const errText = await groqRes.text();
@@ -110,7 +148,10 @@ Deno.serve(async (req: Request) => {
     const jsonMatch = content.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
       console.error("No JSON found in Groq response:", content);
-      return jsonResponse({ error: "Could not parse tone analysis result." }, 500);
+      return jsonResponse(
+        { error: "Could not parse tone analysis result." },
+        500
+      );
     }
 
     let parsed: ToneResult;
@@ -118,7 +159,10 @@ Deno.serve(async (req: Request) => {
       parsed = JSON.parse(jsonMatch[0]);
     } catch {
       console.error("Invalid JSON from Groq:", jsonMatch[0]);
-      return jsonResponse({ error: "Could not parse tone analysis result." }, 500);
+      return jsonResponse(
+        { error: "Could not parse tone analysis result." },
+        500
+      );
     }
 
     // Validate and normalize the response
